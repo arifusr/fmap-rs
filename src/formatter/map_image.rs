@@ -27,8 +27,9 @@ const BG: Color = [17, 17, 27, 255];
 const EDGE: Color = [69, 71, 90, 255];
 const EDGE_ACTIVE: Color = [116, 145, 200, 255];
 const ARROW: Color = [245, 194, 231, 255];
-const TEXT: Color = [205, 214, 244, 255];
-const TEXT_ROOT: Color = [249, 226, 175, 255];
+const TEXT: Color = [232, 238, 252, 255];
+const TEXT_SELECTED: Color = [255, 255, 255, 255];
+const TEXT_ROOT: Color = [255, 234, 182, 255];
 const MARKER: Color = [166, 227, 161, 255];
 const SELECT_BORDER: Color = [245, 224, 220, 255];
 const SELECT_GLOW: Color = [243, 139, 168, 110];
@@ -44,6 +45,62 @@ const DEPTH_BORDERS: [Color; 6] = [
     [250, 179, 135, 255], // peach
     [148, 226, 213, 255], // teal
 ];
+
+/// Layout geometry derived from the canvas cell size so all nodes and
+/// connectors share identical bubble coordinates.
+#[derive(Clone, Copy, Debug)]
+struct CardMetrics {
+    height: f32,
+    expand_x: f32,
+}
+
+fn compute_card_metrics(canvas: &CanvasData, cw: f32, ch: f32) -> CardMetrics {
+    let mut min_dy = usize::MAX;
+    let mut min_gap = usize::MAX;
+
+    for (i, a) in canvas.nodes.iter().enumerate() {
+        for b in canvas.nodes.iter().skip(i + 1) {
+            if a.depth == b.depth {
+                let dy = (a.y as isize - b.y as isize).unsigned_abs();
+                if dy > 0 && dy < min_dy {
+                    min_dy = dy;
+                }
+            }
+            let a_right = a.x + a.width;
+            let b_right = b.x + b.width;
+            if b.x >= a_right {
+                min_gap = min_gap.min(b.x - a_right);
+            } else if a.x >= b_right {
+                min_gap = min_gap.min(a.x - b_right);
+            }
+        }
+    }
+
+    let height = if min_dy >= 2 {
+        (ch * 1.45).max(10.0)
+    } else {
+        (ch * 0.86).max(6.0)
+    };
+    let effective_gap = if min_gap == usize::MAX { 6 } else { min_gap };
+    let expand_x = (cw * 0.75).max(3.0).min(effective_gap as f32 * cw * 0.25);
+
+    CardMetrics { height, expand_x }
+}
+
+fn node_card_rect(
+    node: &CanvasNodeInfo,
+    offset_x: f32,
+    offset_y: f32,
+    cw: f32,
+    ch: f32,
+    metrics: CardMetrics,
+) -> (f32, f32, f32, f32) {
+    let left = node.x as f32 * cw - metrics.expand_x - offset_x;
+    let width = node.width as f32 * cw + metrics.expand_x * 2.0;
+    let cy = node.y as f32 * ch + ch * 0.5 - offset_y;
+    let top = cy - metrics.height * 0.5;
+    (left, top, width, metrics.height)
+}
 
 /// Render the currently visible part of a canvas into an RGBA image.
 ///
@@ -79,11 +136,12 @@ pub fn render_canvas_image(
     let ch = base_ch as f32 * zoom;
 
     let mut img = RgbaImage::from_pixel(width, height, Rgba(BG));
+    let metrics = compute_card_metrics(canvas, cw, ch);
 
-    // Small breathing room so the root card (at cell 0,0) and its selection
-    // glow are not clipped by the edge of the image.
-    let margin_x = (cw * 0.55).max(6.0);
-    let margin_y = (ch * 0.22).max(4.0);
+    // Breathing room so expanded cards (at cell 0,0) and selection glow are
+    // not clipped by the edge of the image.
+    let margin_x = (metrics.expand_x + cw * 0.55).max(8.0);
+    let margin_y = ((metrics.height - ch).max(0.0) * 0.5 + ch * 0.28).max(6.0);
     let offset_x = pan_x as f32 * cw - margin_x;
     let offset_y = pan_y as f32 * ch - margin_y;
 
@@ -101,17 +159,20 @@ pub fn render_canvas_image(
                 offset_y,
                 cw,
                 ch,
+                metrics,
                 if active { EDGE_ACTIVE } else { EDGE },
             );
         }
     }
 
-    draw_arrow_links(&mut img, canvas, offset_x, offset_y, cw, ch);
+    draw_arrow_links(&mut img, canvas, offset_x, offset_y, cw, ch, metrics);
 
     let font = FontRef::try_from_slice(FONT_DATA).expect("embedded font is valid");
     for node in &canvas.nodes {
         let selected = selected_id.map(|id| id == node.id).unwrap_or(false);
-        draw_node(&mut img, node, selected, &font, offset_x, offset_y, cw, ch);
+        draw_node(
+            &mut img, node, selected, &font, offset_x, offset_y, cw, ch, metrics,
+        );
     }
 
     img
@@ -127,8 +188,8 @@ pub fn save_canvas_png(
     cell_height: u16,
 ) -> anyhow::Result<(u32, u32)> {
     let canvas = super::map_canvas::compute_canvas(root, options);
-    // One extra cell compensates for the internal margin so nothing is cut off.
-    let (vw, vh) = (canvas.width.max(1) + 1, canvas.height.max(1) + 1);
+    // Extra cells compensate for internal margin & expanded card padding.
+    let (vw, vh) = (canvas.width.max(1) + 2, canvas.height.max(1) + 2);
     let img = render_canvas_image(
         &canvas,
         selected_id,
@@ -153,12 +214,15 @@ fn draw_tree_edge(
     offset_y: f32,
     cw: f32,
     ch: f32,
+    metrics: CardMetrics,
     color: Color,
 ) {
-    let px = (parent.x + parent.width) as f32 * cw - offset_x;
-    let py = parent.y as f32 * ch + ch / 2.0 - offset_y;
-    let cx = child.x as f32 * cw - offset_x;
-    let cy = child.y as f32 * ch + ch / 2.0 - offset_y;
+    let (pl, pt, pw, ph) = node_card_rect(parent, offset_x, offset_y, cw, ch, metrics);
+    let (cl, ct, _, ch_card) = node_card_rect(child, offset_x, offset_y, cw, ch, metrics);
+    let px = pl + pw;
+    let py = pt + ph * 0.5;
+    let cx = cl;
+    let cy = ct + ch_card * 0.5;
 
     let gap = cx - px;
     let control = (gap * 0.45).max(2.0);
@@ -167,7 +231,7 @@ fn draw_tree_edge(
     let p2 = (cx - control, cy);
     let p3 = (cx, cy);
 
-    let thickness = (ch * 0.07).max(1.0);
+    let thickness = (ch * 0.075).max(1.0);
     draw_bezier(img, p0, p1, p2, p3, thickness, color, 255);
 }
 
@@ -178,6 +242,7 @@ fn draw_arrow_links(
     offset_y: f32,
     cw: f32,
     ch: f32,
+    metrics: CardMetrics,
 ) {
     let index: std::collections::HashMap<&str, usize> = canvas
         .nodes
@@ -186,7 +251,7 @@ fn draw_arrow_links(
         .map(|(i, n)| (n.id.as_str(), i))
         .collect();
 
-    let thickness = (ch * 0.075).max(1.2);
+    let thickness = (ch * 0.08).max(1.2);
     let head_len = (ch * 0.45).max(4.0);
     let head_width = head_len * 0.55;
 
@@ -200,12 +265,14 @@ fn draw_arrow_links(
             }
             let dst = &canvas.nodes[dst_idx];
 
-            let src_right = (src.x + src.width) as f32 * cw - offset_x;
-            let src_left = src.x as f32 * cw - offset_x;
-            let dst_right = (dst.x + dst.width) as f32 * cw - offset_x;
-            let dst_left = dst.x as f32 * cw - offset_x;
-            let sy = src.y as f32 * ch + ch / 2.0 - offset_y;
-            let ty = dst.y as f32 * ch + ch / 2.0 - offset_y;
+            let (sl, st, sw, sh) = node_card_rect(src, offset_x, offset_y, cw, ch, metrics);
+            let (dl, dt, dw, dh) = node_card_rect(dst, offset_x, offset_y, cw, ch, metrics);
+            let src_right = sl + sw;
+            let src_left = sl;
+            let dst_right = dl + dw;
+            let dst_left = dl;
+            let sy = st + sh * 0.5;
+            let ty = dt + dh * 0.5;
 
             let (p0, p1, p2, p3, tip_dir) = if dst.x >= src.x + src.width {
                 // Target on the right.
@@ -273,11 +340,9 @@ fn draw_node(
     offset_y: f32,
     cw: f32,
     ch: f32,
+    metrics: CardMetrics,
 ) {
-    let left = node.x as f32 * cw - offset_x;
-    let top = node.y as f32 * ch + ch * 0.11 - offset_y;
-    let width = node.width as f32 * cw;
-    let height = (ch * 0.78).max(6.0);
+    let (left, top, width, height) = node_card_rect(node, offset_x, offset_y, cw, ch, metrics);
 
     if left + width < 0.0
         || top + height < 0.0
@@ -287,11 +352,11 @@ fn draw_node(
         return;
     }
 
-    let radius = (height * 0.32).min(cw * 0.9).max(2.0);
+    let radius = (height * 0.22).clamp(2.5, 10.0);
     let border_width = if selected {
-        (ch * 0.11).max(2.0)
+        (ch * 0.12).max(2.0)
     } else {
-        (ch * 0.06).max(1.0)
+        (ch * 0.075).max(1.2)
     };
 
     let border = if selected {
@@ -306,7 +371,7 @@ fn draw_node(
             } else {
                 NODE_FILL
             },
-            0.10,
+            0.12,
         )
     } else if node.depth == 0 {
         ROOT_FILL
@@ -343,37 +408,44 @@ fn draw_node(
         border,
     );
 
-    // Label text.
-    let font_size = (cw / MONO_ADVANCE).min(height * 0.82).max(4.0);
-    let text_color = if node.depth == 0 { TEXT_ROOT } else { TEXT };
-    let padding = (cw * 0.55).max(3.0);
+    // Label text: size to the taller card so strokes stay crisp, only scaling
+    // down if a narrow terminal cell forces a long label against the card width.
+    let padding = (cw * 1.15).max(height * 0.35).max(5.0);
     let marker_space = if node.has_children {
-        (cw * 1.7).max(8.0)
+        (cw * 1.9).max(height * 0.65).max(10.0)
     } else {
         0.0
     };
     let max_text_width = (width - padding * 2.0 - marker_space).max(1.0);
+    let ideal_font = (height * 0.58).max(4.0);
+    let measured = text_width(font, &node.label, ideal_font);
+    let font_size = if measured > max_text_width && measured > 0.0 {
+        let fitted = ideal_font * (max_text_width / measured);
+        fitted
+            .max((cw / MONO_ADVANCE * 0.90).min(ideal_font))
+            .max(4.0)
+    } else {
+        ideal_font
+    };
+    let text_color = if selected {
+        TEXT_SELECTED
+    } else if node.depth == 0 {
+        TEXT_ROOT
+    } else {
+        TEXT
+    };
     let label = fit_text(font, &node.label, font_size, max_text_width);
-    let baseline = top
-        + height / 2.0
-        + (font.as_scaled(font_size).ascent() - font.as_scaled(font_size).descent()) / 2.0;
+    let scaled = font.as_scaled(font_size);
+    let text_x = (left + padding).round();
+    let baseline = (top + height * 0.5 + (scaled.ascent() + scaled.descent()) * 0.5).round();
 
-    draw_text(
-        img,
-        font,
-        &label,
-        left + padding,
-        baseline,
-        font_size,
-        text_color,
-        node.depth == 0 || selected,
-    );
+    draw_text(img, font, &label, text_x, baseline, font_size, text_color);
 
     // Fold marker as a crisp geometric triangle.
     if node.has_children {
-        let size = (ch * 0.22).max(2.5);
+        let size = (ch * 0.24).max(3.0);
         let mx = left + width - padding - size * 0.5;
-        let my = top + height / 2.0;
+        let my = top + height * 0.5;
         if node.folded {
             fill_triangle(
                 img,
@@ -595,7 +667,6 @@ fn fill_triangle(img: &mut RgbaImage, a: (f32, f32), b: (f32, f32), c: (f32, f32
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_text(
     img: &mut RgbaImage,
     font: &FontRef<'static>,
@@ -604,11 +675,11 @@ fn draw_text(
     baseline: f32,
     size: f32,
     color: Color,
-    bold: bool,
 ) {
     let scale = PxScale::from(size);
     let scaled = font.as_scaled(scale);
     let mut pen_x = x;
+    let snapped_y = baseline.round();
     let mut prev = None;
 
     for ch in text.chars() {
@@ -620,16 +691,18 @@ fn draw_text(
             pen_x += scaled.kern(prev_id, glyph_id);
         }
 
-        let glyph = glyph_id.with_scale_and_position(scale, ab_glyph::point(pen_x, baseline));
+        let glyph =
+            glyph_id.with_scale_and_position(scale, ab_glyph::point(pen_x.round(), snapped_y));
         if let Some(outlined) = font.outline_glyph(glyph) {
             let bounds = outlined.px_bounds();
+            let base_x = bounds.min.x.floor() as i32;
+            let base_y = bounds.min.y.floor() as i32;
             outlined.draw(|gx, gy, coverage| {
-                let px = bounds.min.x as i32 + gx as i32;
-                let py = bounds.min.y as i32 + gy as i32;
-                blend_pixel(img, px, py, color, coverage);
-                if bold {
-                    blend_pixel(img, px + 1, py, color, coverage * 0.65);
-                }
+                let px = base_x + gx as i32;
+                let py = base_y + gy as i32;
+                // Lift linear antialiasing coverage slightly so thin strokes stay crisp on dark cards.
+                let crisp_cov = coverage.clamp(0.0, 1.0).powf(0.75);
+                blend_pixel(img, px, py, color, crisp_cov);
             });
         }
 
@@ -850,5 +923,98 @@ mod tests {
         assert!(bytes.len() > 100);
         assert_eq!(bytes[..8], [137, 80, 78, 71, 13, 10, 26, 10]);
         assert!(w > 0 && h > 0);
+    }
+
+    #[test]
+    fn card_metrics_expand_without_overlapping_siblings_or_columns() {
+        let canvas = compute_canvas(&sample_tree(), &opts());
+        let cw = DEFAULT_CELL.0 as f32;
+        let ch = DEFAULT_CELL.1 as f32;
+        let metrics = compute_card_metrics(&canvas, cw, ch);
+
+        assert!(metrics.height > ch);
+        assert!(metrics.expand_x > 0.0);
+
+        let rects: Vec<(f32, f32, f32, f32)> = canvas
+            .nodes
+            .iter()
+            .map(|n| node_card_rect(n, 0.0, 0.0, cw, ch, metrics))
+            .collect();
+
+        for (i, a) in rects.iter().enumerate() {
+            for b in rects.iter().skip(i + 1) {
+                let overlap_x = a.0 < b.0 + b.2 && a.0 + a.2 > b.0;
+                let overlap_y = a.1 < b.1 + b.3 && a.1 + a.3 > b.1;
+                assert!(
+                    !(overlap_x && overlap_y),
+                    "node cards overlapped: {:?} vs {:?}",
+                    a,
+                    b
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn long_label_fits_inside_expanded_card_at_default_cell_size() {
+        let mut root = TreeNode::new("root", "Node Panjang Untuk Uji Tampilan 36");
+        root.children.push(TreeNode::new("c", "Child"));
+        let canvas = compute_canvas(&root, &opts());
+        let cw = DEFAULT_CELL.0 as f32;
+        let ch = DEFAULT_CELL.1 as f32;
+        let metrics = compute_card_metrics(&canvas, cw, ch);
+        let (_, _, width, height) = node_card_rect(&canvas.nodes[0], 0.0, 0.0, cw, ch, metrics);
+
+        let font = FontRef::try_from_slice(FONT_DATA).expect("embedded font is valid");
+        let padding = (cw * 1.15).max(height * 0.35).max(5.0);
+        let marker_space = (cw * 1.9).max(height * 0.65).max(10.0);
+        let max_text_width = width - padding * 2.0 - marker_space;
+        let font_size = (height * 0.58).max(4.0);
+        let fitted = fit_text(&font, &canvas.nodes[0].label, font_size, max_text_width);
+        assert_eq!(fitted, canvas.nodes[0].label);
+    }
+
+    #[test]
+    fn label_stays_vertically_inside_card_at_common_cell_sizes() {
+        let mut root = TreeNode::new("root", "Rencana Produk gjpqy");
+        root.children.push(TreeNode::new("a", "Typography Alpha"));
+        root.children.push(TreeNode::new("b", "Beta Descender gyp"));
+        let canvas = compute_canvas(&root, &opts());
+        let font = FontRef::try_from_slice(FONT_DATA).expect("embedded font is valid");
+
+        for (cw, ch) in [(9.0_f32, 18.0_f32), (10.0, 20.0), (16.0, 32.0)] {
+            let metrics = compute_card_metrics(&canvas, cw, ch);
+            for node in &canvas.nodes {
+                let (_, top, width, height) = node_card_rect(node, 0.0, 0.0, cw, ch, metrics);
+                let padding = (cw * 1.15).max(height * 0.35).max(5.0);
+                let marker_space = if node.has_children {
+                    (cw * 1.9).max(height * 0.65).max(10.0)
+                } else {
+                    0.0
+                };
+                let max_text_width = (width - padding * 2.0 - marker_space).max(1.0);
+                let ideal_font = (height * 0.58).max(4.0);
+                let measured = text_width(&font, &node.label, ideal_font);
+                let font_size = if measured > max_text_width && measured > 0.0 {
+                    (ideal_font * (max_text_width / measured))
+                        .max((cw / MONO_ADVANCE * 0.90).min(ideal_font))
+                        .max(4.0)
+                } else {
+                    ideal_font
+                };
+
+                let scaled = font.as_scaled(font_size);
+                let baseline =
+                    (top + height * 0.5 + (scaled.ascent() + scaled.descent()) * 0.5).round();
+                assert!(
+                    baseline - scaled.ascent() >= top + 1.0,
+                    "glyph tops overflow at cell {cw}x{ch}: top={top}, baseline={baseline}"
+                );
+                assert!(
+                    baseline - scaled.descent() <= top + height - 1.0,
+                    "descenders overflow at cell {cw}x{ch}: baseline={baseline}, height={height}"
+                );
+            }
+        }
     }
 }

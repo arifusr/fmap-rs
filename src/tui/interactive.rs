@@ -294,7 +294,7 @@ fn tui_loop<B: ratatui::backend::Backend>(
     let mut last_refresh = Instant::now();
 
     let canvas_opts = CanvasOptions {
-        max_label: 34,
+        max_label: 36,
         level_gap: 6,
         row_gap: 2,
         ascii: false,
@@ -447,8 +447,12 @@ fn tui_loop<B: ratatui::backend::Backend>(
                             image_cache = Some((key, protocol));
                         }
                         if let Some((_, protocol)) = image_cache.as_mut() {
-                            let widget = StatefulImage::default()
-                                .resize(Resize::Fit(Some(FilterType::Triangle)));
+                            let resize = if graphics_protocol == ProtocolType::Halfblocks {
+                                Resize::Fit(Some(FilterType::Triangle))
+                            } else {
+                                Resize::Crop(None)
+                            };
+                            let widget = StatefulImage::default().resize(resize);
                             f.render_stateful_widget(widget, inner, protocol);
                         }
                     }
