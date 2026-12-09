@@ -23,10 +23,13 @@ Reimplementasi utilitas CLI `fmap` dari Node.js ke **Rust murni (Native)** denga
 ```text
 fmap-rs/
 ├── Cargo.toml
+├── install.sh               # Installer Linux (unduh binary dari GitHub Releases)
 ├── README.md
 ├── assets/
 │   ├── DejaVuSansMono.ttf   # Font monospace yang di-embed untuk canvas grafis
 │   └── DejaVu-LICENSE.txt
+├── scripts/
+│   └── build-release.sh     # Build, strip, dan paketkan aset rilis
 └── src/
     ├── main.rs              # Main entry point & CLI command dispatcher
     ├── cli/
@@ -47,6 +50,50 @@ fmap-rs/
         ├── mod.rs
         └── interactive.rs   # Interactive TUI (Ratatui multi-panel + scroll)
 ```
+
+---
+
+## 📦 Instalasi
+
+### Cara cepat (Linux x86_64 / aarch64)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/arifusr/fmap-rs/main/install.sh | bash
+```
+
+Installer akan mengunduh `fmap-linux-<arsitektur>.tar.gz` beserta checksum
+SHA-256 dari GitHub Releases, memverifikasi integritasnya, lalu memasang binary
+ke `~/.local/bin/fmap`.
+
+Pasang secara global ke `/usr/local/bin` (memakai `sudo` bila perlu):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/arifusr/fmap-rs/main/install.sh | bash -s -- --system
+```
+
+Pasang versi rilis tertentu:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/arifusr/fmap-rs/main/install.sh | bash -s -- --version v1.9.2
+```
+
+Hapus instalasi:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/arifusr/fmap-rs/main/install.sh | bash -s -- --uninstall
+```
+
+Atau jalankan langsung dari repo:
+
+```bash
+./install.sh --help
+```
+
+> **Catatan**: installer membutuhkan aset rilis yang sudah dipublikasikan di
+> repo ini. Workflow `.github/workflows/release.yml` membuat
+> `fmap-linux-x86_64.tar.gz` + `.sha256` secara otomatis saat tag `v*` di-push.
+> Saat ini workflow hanya membangun x86_64; arsitektur aarch64 memerlukan aset
+> rilis terpisah.
 
 ---
 

@@ -1,12 +1,12 @@
 //! High-resolution raster renderer for the 2D canvas.
 //!
 //! The character-grid renderer in [`super::map_canvas`] is kept as a fallback.
-//! This module reuses the same layout (`CanvasData`) but paints it into an RGBA
+//! This module reuses the same layout (`CanvasLayout`) but paints it into an RGBA
 //! image: rounded node cards, smooth bezier connectors, coloured arrow links
 //! and a highlighted selection. The resulting image is displayed in the TUI
 //! through `ratatui-image` (sixel / kitty / iTerm2 / halfblocks).
 
-use super::map_canvas::{CanvasData, CanvasNodeInfo, CanvasOptions};
+use super::map_canvas::{child_lists, CanvasLayout, CanvasNodeInfo, CanvasOptions};
 use crate::model::TreeNode;
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use image::{Rgba, RgbaImage};
@@ -54,24 +54,43 @@ struct CardMetrics {
     expand_x: f32,
 }
 
-fn compute_card_metrics(canvas: &CanvasData, cw: f32, ch: f32) -> CardMetrics {
+fn compute_card_metrics(canvas: &CanvasLayout, cw: f32, ch: f32) -> CardMetrics {
     let mut min_dy = usize::MAX;
     let mut min_gap = usize::MAX;
 
-    for (i, a) in canvas.nodes.iter().enumerate() {
-        for b in canvas.nodes.iter().skip(i + 1) {
-            if a.depth == b.depth {
-                let dy = (a.y as isize - b.y as isize).unsigned_abs();
-                if dy > 0 && dy < min_dy {
-                    min_dy = dy;
-                }
+    let max_depth = canvas.nodes.iter().map(|n| n.depth).max().unwrap_or(0);
+    let mut max_width = vec![0usize; max_depth + 1];
+    let mut xs_at_depth: Vec<Option<usize>> = vec![None; max_depth + 1];
+    let mut ys_at_depth: Vec<Vec<usize>> = vec![Vec::new(); max_depth + 1];
+
+    for node in &canvas.nodes {
+        max_width[node.depth] = max_width[node.depth].max(node.width);
+        xs_at_depth[node.depth].get_or_insert(node.x);
+        ys_at_depth[node.depth].push(node.y);
+    }
+
+    // Horizontal gaps only exist between different depths (nodes at the same
+    // depth share the same x). The smallest gap is therefore between adjacent
+    // depth levels, using the widest node of the shallower level.
+    for depth in 0..max_depth {
+        if let (Some(left_x), Some(right_x)) = (xs_at_depth[depth], xs_at_depth[depth + 1]) {
+            let left_right = left_x + max_width[depth];
+            if right_x >= left_right {
+                min_gap = min_gap.min(right_x - left_right);
             }
-            let a_right = a.x + a.width;
-            let b_right = b.x + b.width;
-            if b.x >= a_right {
-                min_gap = min_gap.min(b.x - a_right);
-            } else if a.x >= b_right {
-                min_gap = min_gap.min(a.x - b_right);
+        }
+    }
+
+    // Minimum vertical distance between nodes on the same level.
+    for ys in &mut ys_at_depth {
+        if ys.len() < 2 {
+            continue;
+        }
+        ys.sort_unstable();
+        for pair in ys.windows(2) {
+            let dy = pair[1] - pair[0];
+            if dy > 0 && dy < min_dy {
+                min_dy = dy;
             }
         }
     }
@@ -115,7 +134,7 @@ fn node_card_rect(
 /// terminal cell.
 #[allow(clippy::too_many_arguments)]
 pub fn render_canvas_image(
-    canvas: &CanvasData,
+    canvas: &CanvasLayout,
     selected_id: Option<&str>,
     pan_x: usize,
     pan_y: usize,
@@ -146,8 +165,10 @@ pub fn render_canvas_image(
     let offset_y = pan_y as f32 * ch - margin_y;
 
     // Edges first, nodes on top so the cards cover the connector endpoints.
+    let children = child_lists(&canvas.nodes);
     for (pidx, parent) in canvas.nodes.iter().enumerate() {
-        for child in canvas.nodes.iter().filter(|n| n.parent_idx == Some(pidx)) {
+        for &cidx in &children[pidx] {
+            let child = &canvas.nodes[cidx];
             let active = selected_id
                 .map(|id| id == parent.id || id == child.id)
                 .unwrap_or(false);
@@ -187,7 +208,7 @@ pub fn save_canvas_png(
     cell_width: u16,
     cell_height: u16,
 ) -> anyhow::Result<(u32, u32)> {
-    let canvas = super::map_canvas::compute_canvas(root, options);
+    let canvas = super::map_canvas::compute_layout(root, options);
     // Extra cells compensate for internal margin & expanded card padding.
     let (vw, vh) = (canvas.width.max(1) + 2, canvas.height.max(1) + 2);
     let img = render_canvas_image(
@@ -237,7 +258,7 @@ fn draw_tree_edge(
 
 fn draw_arrow_links(
     img: &mut RgbaImage,
-    canvas: &CanvasData,
+    canvas: &CanvasLayout,
     offset_x: f32,
     offset_y: f32,
     cw: f32,
@@ -772,7 +793,7 @@ fn blend_pixel(img: &mut RgbaImage, x: i32, y: i32, color: Color, coverage: f32)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::formatter::{compute_canvas, CanvasOptions};
+    use crate::formatter::{compute_layout, CanvasOptions};
 
     fn opts() -> CanvasOptions {
         CanvasOptions {
@@ -800,7 +821,7 @@ mod tests {
 
     #[test]
     fn image_has_expected_dimensions() {
-        let canvas = compute_canvas(&sample_tree(), &opts());
+        let canvas = compute_layout(&sample_tree(), &opts());
         let img = render_canvas_image(
             &canvas,
             Some("root"),
@@ -819,7 +840,7 @@ mod tests {
 
     #[test]
     fn selection_changes_the_image() {
-        let canvas = compute_canvas(&sample_tree(), &opts());
+        let canvas = compute_layout(&sample_tree(), &opts());
         let plain =
             render_canvas_image(&canvas, None, 0, 0, canvas.width, canvas.height, 8, 16, 1.0);
         let selected = render_canvas_image(
@@ -838,7 +859,7 @@ mod tests {
 
     #[test]
     fn panning_changes_the_image() {
-        let canvas = compute_canvas(&sample_tree(), &opts());
+        let canvas = compute_layout(&sample_tree(), &opts());
         let at_origin =
             render_canvas_image(&canvas, None, 0, 0, canvas.width, canvas.height, 8, 16, 1.0);
         let panned =
@@ -848,7 +869,7 @@ mod tests {
 
     #[test]
     fn zoom_changes_content_but_not_image_size() {
-        let canvas = compute_canvas(&sample_tree(), &opts());
+        let canvas = compute_layout(&sample_tree(), &opts());
         let normal =
             render_canvas_image(&canvas, None, 0, 0, canvas.width, canvas.height, 8, 16, 1.0);
         let zoomed =
@@ -859,12 +880,10 @@ mod tests {
 
     #[test]
     fn empty_canvas_is_still_a_valid_image() {
-        let canvas = CanvasData {
+        let canvas = CanvasLayout {
             nodes: Vec::new(),
             width: 0,
             height: 0,
-            grid: Vec::new(),
-            arrow_mask: Vec::new(),
             ascii: false,
         };
         let img = render_canvas_image(&canvas, None, 0, 0, 1, 1, 8, 16, 1.0);
@@ -879,7 +898,7 @@ mod tests {
         use ratatui_image::picker::{Picker, ProtocolType};
         use ratatui_image::{protocol::StatefulProtocol, Resize, StatefulImage};
 
-        let canvas = compute_canvas(&sample_tree(), &opts());
+        let canvas = compute_layout(&sample_tree(), &opts());
         let img = render_canvas_image(&canvas, Some("a"), 0, 0, 40, 12, 8, 16, 1.0);
 
         let mut picker = Picker::from_fontsize((8, 16));
@@ -927,7 +946,7 @@ mod tests {
 
     #[test]
     fn card_metrics_expand_without_overlapping_siblings_or_columns() {
-        let canvas = compute_canvas(&sample_tree(), &opts());
+        let canvas = compute_layout(&sample_tree(), &opts());
         let cw = DEFAULT_CELL.0 as f32;
         let ch = DEFAULT_CELL.1 as f32;
         let metrics = compute_card_metrics(&canvas, cw, ch);
@@ -959,7 +978,7 @@ mod tests {
     fn long_label_fits_inside_expanded_card_at_default_cell_size() {
         let mut root = TreeNode::new("root", "Node Panjang Untuk Uji Tampilan 36");
         root.children.push(TreeNode::new("c", "Child"));
-        let canvas = compute_canvas(&root, &opts());
+        let canvas = compute_layout(&root, &opts());
         let cw = DEFAULT_CELL.0 as f32;
         let ch = DEFAULT_CELL.1 as f32;
         let metrics = compute_card_metrics(&canvas, cw, ch);
@@ -979,7 +998,7 @@ mod tests {
         let mut root = TreeNode::new("root", "Rencana Produk gjpqy");
         root.children.push(TreeNode::new("a", "Typography Alpha"));
         root.children.push(TreeNode::new("b", "Beta Descender gyp"));
-        let canvas = compute_canvas(&root, &opts());
+        let canvas = compute_layout(&root, &opts());
         let font = FontRef::try_from_slice(FONT_DATA).expect("embedded font is valid");
 
         for (cw, ch) in [(9.0_f32, 18.0_f32), (10.0, 20.0), (16.0, 32.0)] {

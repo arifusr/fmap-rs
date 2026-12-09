@@ -1,7 +1,7 @@
 use crate::cli::GraphicsMode;
 use crate::formatter::{
-    compute_canvas, find_canvas_neighbor, render_canvas_image, CanvasData, CanvasNodeInfo,
-    CanvasOptions, DEFAULT_IMAGE_CELL,
+    compute_layout, compute_viewport, find_canvas_neighbor, render_canvas_image, CanvasLayout,
+    CanvasNodeInfo, CanvasOptions, DEFAULT_IMAGE_CELL,
 };
 use crate::model::TreeNode;
 use crate::storage::LadybugStorage;
@@ -289,6 +289,8 @@ fn tui_loop<B: ratatui::backend::Backend>(
     };
     // Cached encoded image; invalidated when the tree, selection or viewport changes.
     let mut image_cache: Option<(u64, StatefulProtocol)> = None;
+    // Cached layout; only recomputed when the tree signature changes.
+    let mut layout_cache: Option<(u64, CanvasLayout)> = None;
 
     let refresh_interval = Duration::from_millis(500);
     let mut last_refresh = Instant::now();
@@ -316,13 +318,31 @@ fn tui_loop<B: ratatui::backend::Backend>(
             status = None;
         }
 
-        let canvas_data = compute_canvas(tree, &canvas_opts);
-        let visible_nodes = flatten_visible(tree, 0, None);
+        // Fingerprint hanya field yang memengaruhi layout. Selama tree tidak
+        // berubah, layout hasil hitungan sebelumnya dipakai ulang.
+        let layout_signature = tree_fingerprint(tree);
+        if layout_cache
+            .as_ref()
+            .map_or(true, |(signature, _)| *signature != layout_signature)
+        {
+            layout_cache = Some((layout_signature, compute_layout(tree, &canvas_opts)));
+        }
+        let canvas_data = &layout_cache
+            .as_ref()
+            .expect("layout cache is initialized above")
+            .1;
+
+        // Di mode canvas, daftar node yang terlihat sudah tersedia di layout
+        // (dan setara dengan `flatten_visible`), jadi tidak perlu traversal +
+        // alokasi tambahan tiap frame. Mode outliner tetap membutuhkannya.
+        let visible_nodes = if is_canvas_mode {
+            Vec::new()
+        } else {
+            flatten_visible(tree, 0, None)
+        };
 
         // Pastikan selected_id selalu valid
-        if !visible_nodes.iter().any(|it| it.node.id == selected_id)
-            && !canvas_data.nodes.iter().any(|n| n.id == selected_id)
-        {
+        if !canvas_data.nodes.iter().any(|n| n.id == selected_id) {
             selected_id = tree.id.clone();
         }
 
@@ -1087,7 +1107,7 @@ fn tui_loop<B: ratatui::backend::Backend>(
                     }
                     KeyCode::Left => {
                         if is_canvas_mode {
-                            let cdata = compute_canvas(tree, &canvas_opts);
+                            let cdata = compute_layout(tree, &canvas_opts);
                             if let Some(curr_idx) =
                                 cdata.nodes.iter().position(|n| n.id == selected_id)
                             {
@@ -1114,7 +1134,7 @@ fn tui_loop<B: ratatui::backend::Backend>(
                     }
                     KeyCode::Right => {
                         if is_canvas_mode {
-                            let cdata = compute_canvas(tree, &canvas_opts);
+                            let cdata = compute_layout(tree, &canvas_opts);
                             if let Some(curr_idx) =
                                 cdata.nodes.iter().position(|n| n.id == selected_id)
                             {
@@ -1175,7 +1195,7 @@ fn tui_loop<B: ratatui::backend::Backend>(
                     }
                     KeyCode::Up => {
                         if is_canvas_mode {
-                            let cdata = compute_canvas(tree, &canvas_opts);
+                            let cdata = compute_layout(tree, &canvas_opts);
                             if let Some(curr_idx) =
                                 cdata.nodes.iter().position(|n| n.id == selected_id)
                             {
@@ -1200,7 +1220,7 @@ fn tui_loop<B: ratatui::backend::Backend>(
                     }
                     KeyCode::Down => {
                         if is_canvas_mode {
-                            let cdata = compute_canvas(tree, &canvas_opts);
+                            let cdata = compute_layout(tree, &canvas_opts);
                             if let Some(curr_idx) =
                                 cdata.nodes.iter().position(|n| n.id == selected_id)
                             {
@@ -1313,9 +1333,31 @@ fn cell_size_from_pixels(columns: u16, rows: u16, width: u16, height: u16) -> Op
     }
 }
 
+/// Hash only the fields that affect `compute_layout`. This is the dirty flag
+/// for the layout cache: while the map is unchanged the cached layout is reused
+/// instead of being recomputed on every TUI frame.
+fn tree_fingerprint(tree: &TreeNode) -> u64 {
+    fn visit(node: &TreeNode, hasher: &mut DefaultHasher) {
+        node.id.hash(hasher);
+        node.text.hash(hasher);
+        node.folded.hash(hasher);
+        for link in &node.arrow_links {
+            link.hash(hasher);
+        }
+        node.children.len().hash(hasher);
+        for child in &node.children {
+            visit(child, hasher);
+        }
+    }
+
+    let mut hasher = DefaultHasher::new();
+    visit(tree, &mut hasher);
+    hasher.finish()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn canvas_image_key(
-    canvas: &CanvasData,
+    canvas: &CanvasLayout,
     selected_id: Option<&str>,
     pan_x: usize,
     pan_y: usize,
@@ -1623,36 +1665,44 @@ fn format_local_timestamp(timestamp: Option<&str>) -> String {
 }
 
 fn render_canvas_viewport(
-    canvas: &CanvasData,
+    canvas: &CanvasLayout,
     selected_id: Option<&str>,
     pan_x: usize,
     pan_y: usize,
     vw: usize,
     vh: usize,
 ) -> Vec<Line<'static>> {
-    let mut lines = Vec::with_capacity(vh);
+    let viewport = compute_viewport(canvas, pan_x, pan_y, vw, vh);
+    let mut lines = Vec::with_capacity(viewport.height);
 
-    for y in pan_y..(pan_y + vh) {
+    // Kolom yang benar-benar berisi peta (bisa lebih pendek dari viewport).
+    let x_end = canvas.width.saturating_sub(pan_x).min(viewport.width);
+
+    for vy in 0..viewport.height {
+        let y = pan_y.saturating_add(vy);
         if y >= canvas.height {
             lines.push(Line::from(""));
             continue;
         }
 
-        let row = &canvas.grid[y];
+        let row = &viewport.grid[vy];
         let mut spans = Vec::new();
 
         // Cari semua node pada baris y
         let row_nodes: Vec<&CanvasNodeInfo> = canvas.nodes.iter().filter(|n| n.y == y).collect();
 
-        let mut x = pan_x;
-        let x_end = (pan_x + vw).min(canvas.width);
+        let mut lx = 0usize;
+        while lx < x_end {
+            let x = pan_x.saturating_add(lx);
 
-        while x < x_end {
             // Cek apakah koordinat x berada di dalam kotak suatu node
             if let Some(n) = row_nodes.iter().find(|n| x >= n.x && x < n.x + n.width) {
                 let is_selected = selected_id.map(|sid| sid == n.id).unwrap_or(false);
-                let node_end = (n.x + n.width).min(x_end);
-                let text: String = row[x..node_end].iter().collect();
+                let node_end = (n.x + n.width)
+                    .min(pan_x.saturating_add(x_end))
+                    .saturating_sub(pan_x)
+                    .min(row.len());
+                let text: String = row[lx..node_end].iter().collect();
 
                 let style = if is_selected {
                     Style::default()
@@ -1670,27 +1720,28 @@ fn render_canvas_viewport(
                 };
 
                 spans.push(Span::styled(text, style));
-                x = node_end;
+                lx = node_end;
             } else {
-                let start_x = x;
-                let first_char = row.get(x).copied().unwrap_or(' ');
-                let is_arrow = canvas
+                let start_lx = lx;
+                let first_char = row.get(lx).copied().unwrap_or(' ');
+                let is_arrow = viewport
                     .arrow_mask
-                    .get(y)
-                    .and_then(|r| r.get(x))
+                    .get(vy)
+                    .and_then(|r| r.get(lx))
                     .copied()
                     .unwrap_or(false);
                 let is_edge = !is_arrow && is_box_drawing_char(first_char);
 
-                while x < x_end {
+                while lx < x_end {
+                    let x = pan_x.saturating_add(lx);
                     if row_nodes.iter().any(|n| x >= n.x && x < n.x + n.width) {
                         break;
                     }
-                    let ch = row.get(x).copied().unwrap_or(' ');
-                    let ch_is_arrow = canvas
+                    let ch = row.get(lx).copied().unwrap_or(' ');
+                    let ch_is_arrow = viewport
                         .arrow_mask
-                        .get(y)
-                        .and_then(|r| r.get(x))
+                        .get(vy)
+                        .and_then(|r| r.get(lx))
                         .copied()
                         .unwrap_or(false);
                     if ch_is_arrow != is_arrow {
@@ -1699,10 +1750,10 @@ fn render_canvas_viewport(
                     if !is_arrow && is_box_drawing_char(ch) != is_edge {
                         break;
                     }
-                    x += 1;
+                    lx += 1;
                 }
 
-                let text: String = row[start_x..x].iter().collect();
+                let text: String = row[start_lx..lx].iter().collect();
                 let style = if is_arrow {
                     Style::default()
                         .fg(Color::Magenta)
@@ -1802,6 +1853,30 @@ fn toggle_fold(node: &mut TreeNode, target_id: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tree_fingerprint_tracks_layout_inputs() {
+        let mut root = TreeNode::new("root", "Root");
+        root.children.push(TreeNode::new("x", "X"));
+        let baseline = tree_fingerprint(&root);
+        assert_eq!(baseline, tree_fingerprint(&root.clone()));
+
+        let mut renamed = root.clone();
+        renamed.children[0].text = "Y".to_string();
+        assert_ne!(baseline, tree_fingerprint(&renamed));
+
+        let mut folded = root.clone();
+        folded.children[0].folded = true;
+        assert_ne!(baseline, tree_fingerprint(&folded));
+
+        let mut linked = root.clone();
+        linked.children[0].arrow_links.push("root".to_string());
+        assert_ne!(baseline, tree_fingerprint(&linked));
+
+        let mut extended = root.clone();
+        extended.children.push(TreeNode::new("z", "Z"));
+        assert_ne!(baseline, tree_fingerprint(&extended));
+    }
 
     #[test]
     fn incoming_arrow_links_include_nested_sources() {

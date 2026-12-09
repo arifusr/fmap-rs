@@ -56,12 +56,48 @@ impl CanvasData {
     }
 }
 
+/// Node positions and canvas dimensions without the (potentially huge) character
+/// grid. The graphical renderer and the viewport painter only need this.
+#[derive(Clone, Debug)]
+pub struct CanvasLayout {
+    pub nodes: Vec<CanvasNodeInfo>,
+    pub width: usize,
+    pub height: usize,
+    pub ascii: bool,
+}
+
+/// A lazily painted window into a [`CanvasLayout`]. Only the requested viewport
+/// is allocated; coordinates are stored relative to `origin_x`/`origin_y`.
+#[derive(Clone, Debug)]
+pub struct CanvasViewport {
+    pub origin_x: usize,
+    pub origin_y: usize,
+    pub width: usize,
+    pub height: usize,
+    pub grid: Vec<Vec<char>>,
+    pub arrow_mask: Vec<Vec<bool>>,
+}
+
 pub fn render_canvas(root: &TreeNode, options: &CanvasOptions) -> String {
     let data = compute_canvas(root, options);
     data.to_string()
 }
 
-pub fn compute_canvas(root: &TreeNode, options: &CanvasOptions) -> CanvasData {
+/// Build the child-index adjacency list once so layout and drawing passes do not
+/// have to scan every node to find each parent's children (which is O(n^2)).
+pub fn child_lists(nodes: &[CanvasNodeInfo]) -> Vec<Vec<usize>> {
+    let mut children = vec![Vec::new(); nodes.len()];
+    for (idx, node) in nodes.iter().enumerate() {
+        if let Some(parent) = node.parent_idx {
+            if parent < children.len() {
+                children[parent].push(idx);
+            }
+        }
+    }
+    children
+}
+
+pub fn compute_layout(root: &TreeNode, options: &CanvasOptions) -> CanvasLayout {
     let mut layout_nodes: Vec<CanvasNodeInfo> = Vec::new();
     let mut max_depth = 0;
 
@@ -130,12 +166,10 @@ pub fn compute_canvas(root: &TreeNode, options: &CanvasOptions) -> CanvasData {
     collect(root, 0, None, &mut max_depth, options, &mut layout_nodes);
 
     if layout_nodes.is_empty() {
-        return CanvasData {
+        return CanvasLayout {
             nodes: Vec::new(),
             width: 0,
             height: 0,
-            grid: Vec::new(),
-            arrow_mask: Vec::new(),
             ascii: options.ascii,
         };
     }
@@ -158,8 +192,15 @@ pub fn compute_canvas(root: &TreeNode, options: &CanvasOptions) -> CanvasData {
     }
 
     // Hitung posisi Y daun dan pusatkan induk
+    let children = child_lists(&layout_nodes);
     let mut next_row = 0;
-    assign_y(0, &mut layout_nodes, options.row_gap, &mut next_row);
+    assign_y(
+        0,
+        &mut layout_nodes,
+        &children,
+        options.row_gap,
+        &mut next_row,
+    );
 
     let min_y = layout_nodes.iter().map(|n| n.y).min().unwrap_or(0);
     for ln in &mut layout_nodes {
@@ -169,40 +210,79 @@ pub fn compute_canvas(root: &TreeNode, options: &CanvasOptions) -> CanvasData {
     let total_width = x_at[max_depth] + max_width[max_depth] + 4;
     let total_height = layout_nodes.iter().map(|n| n.y).max().unwrap_or(0) + 1;
 
-    // Render ke grid karakter 2D
-    let mut grid = vec![vec![' '; total_width]; total_height];
-    let mut arrow_mask = vec![vec![false; total_width]; total_height];
-
-    // Gambar edge garis konektor antar induk dan anak
-    draw_tree_edges(&mut grid, &layout_nodes, options.ascii);
-
-    // Gambar arrow link antar-node (bukan edge pohon). Digambar sebelum label
-    // agar kotak/label node tetap utuh dan menutupi garis yang melewatinya.
-    draw_arrow_links(&mut grid, &mut arrow_mask, &layout_nodes, options.ascii);
-
-    // Gambar label node [ Text ▾ ]
-    for ln in &layout_nodes {
-        let box_text = if ln.marker.is_empty() {
-            format!("[ {} ]", ln.label)
-        } else {
-            format!("[ {} ] {}", ln.label, ln.marker)
-        };
-
-        put_str(&mut grid, ln.x, ln.y, &box_text);
-
-        // Label menimpa arrow, jadi bersihkan mask pada sel yang tertutup.
-        for x in ln.x..(ln.x + box_text.chars().count()).min(total_width) {
-            arrow_mask[ln.y][x] = false;
-        }
-    }
-
-    CanvasData {
+    CanvasLayout {
         nodes: layout_nodes,
         width: total_width,
         height: total_height,
+        ascii: options.ascii,
+    }
+}
+
+pub fn compute_canvas(root: &TreeNode, options: &CanvasOptions) -> CanvasData {
+    let layout = compute_layout(root, options);
+    let mut grid = vec![vec![' '; layout.width]; layout.height];
+    let mut arrow_mask = vec![vec![false; layout.width]; layout.height];
+
+    if layout.width > 0 && layout.height > 0 {
+        let mut surface = Surface::new(
+            &mut grid,
+            &mut arrow_mask,
+            0,
+            0,
+            layout.width,
+            layout.height,
+        );
+
+        // Gambar edge garis konektor antar induk dan anak
+        let children = child_lists(&layout.nodes);
+        draw_tree_edges(&mut surface, &layout.nodes, &children, layout.ascii);
+
+        // Gambar arrow link antar-node (bukan edge pohon). Digambar sebelum label
+        // agar kotak/label node tetap utuh dan menutupi garis yang melewatinya.
+        draw_arrow_links(&mut surface, &layout.nodes, layout.ascii);
+
+        // Gambar label node [ Text ▾ ]
+        draw_node_labels(&mut surface, &layout.nodes);
+    }
+
+    CanvasData {
+        nodes: layout.nodes,
+        width: layout.width,
+        height: layout.height,
         grid,
         arrow_mask,
-        ascii: options.ascii,
+        ascii: layout.ascii,
+    }
+}
+
+/// Paint only the requested window of a layout. The returned grid is
+/// `width` × `height` (viewport-sized), not canvas-sized, so memory and paint
+/// work stay bounded by what the terminal can actually show.
+pub fn compute_viewport(
+    layout: &CanvasLayout,
+    pan_x: usize,
+    pan_y: usize,
+    width: usize,
+    height: usize,
+) -> CanvasViewport {
+    let mut grid = vec![vec![' '; width]; height];
+    let mut arrow_mask = vec![vec![false; width]; height];
+
+    if width > 0 && height > 0 && !layout.nodes.is_empty() {
+        let mut surface = Surface::new(&mut grid, &mut arrow_mask, pan_x, pan_y, width, height);
+        let children = child_lists(&layout.nodes);
+        draw_tree_edges(&mut surface, &layout.nodes, &children, layout.ascii);
+        draw_arrow_links(&mut surface, &layout.nodes, layout.ascii);
+        draw_node_labels(&mut surface, &layout.nodes);
+    }
+
+    CanvasViewport {
+        origin_x: pan_x,
+        origin_y: pan_y,
+        width,
+        height,
+        grid,
+        arrow_mask,
     }
 }
 
@@ -323,20 +403,21 @@ pub fn find_canvas_neighbor(
     None
 }
 
-fn assign_y(idx: usize, nodes: &mut [CanvasNodeInfo], row_gap: usize, next_row: &mut usize) {
-    let child_indices: Vec<usize> = nodes
-        .iter()
-        .enumerate()
-        .filter(|(_, n)| n.parent_idx == Some(idx))
-        .map(|(i, _)| i)
-        .collect();
+fn assign_y(
+    idx: usize,
+    nodes: &mut [CanvasNodeInfo],
+    children: &[Vec<usize>],
+    row_gap: usize,
+    next_row: &mut usize,
+) {
+    let child_indices = &children[idx];
 
     if child_indices.is_empty() {
         nodes[idx].y = *next_row;
         *next_row += row_gap;
     } else {
-        for &cidx in &child_indices {
-            assign_y(cidx, nodes, row_gap, next_row);
+        for &cidx in child_indices {
+            assign_y(cidx, nodes, children, row_gap, next_row);
         }
         let k = child_indices.len();
         nodes[idx].y = if k % 2 == 1 {
@@ -347,37 +428,190 @@ fn assign_y(idx: usize, nodes: &mut [CanvasNodeInfo], row_gap: usize, next_row: 
     }
 }
 
+/// A clipped drawing surface. Coordinates are absolute canvas coordinates;
+/// only cells inside the current viewport are actually written.
+struct Surface<'a> {
+    grid: &'a mut [Vec<char>],
+    mask: &'a mut [Vec<bool>],
+    origin_x: usize,
+    origin_y: usize,
+    width: usize,
+    height: usize,
+}
+
+impl<'a> Surface<'a> {
+    fn new(
+        grid: &'a mut [Vec<char>],
+        mask: &'a mut [Vec<bool>],
+        origin_x: usize,
+        origin_y: usize,
+        width: usize,
+        height: usize,
+    ) -> Self {
+        debug_assert_eq!(grid.len(), height);
+        debug_assert_eq!(mask.len(), height);
+        Self {
+            grid,
+            mask,
+            origin_x,
+            origin_y,
+            width,
+            height,
+        }
+    }
+
+    fn local(&self, x: usize, y: usize) -> Option<(usize, usize)> {
+        if x < self.origin_x || y < self.origin_y {
+            return None;
+        }
+        let gx = x - self.origin_x;
+        let gy = y - self.origin_y;
+        if gx >= self.width || gy >= self.height {
+            return None;
+        }
+        if gy >= self.grid.len() || gx >= self.grid[gy].len() {
+            return None;
+        }
+        Some((gx, gy))
+    }
+
+    /// Inclusive bounding-box intersection test against the viewport.
+    fn intersects(&self, min_x: usize, min_y: usize, max_x: usize, max_y: usize) -> bool {
+        if self.width == 0 || self.height == 0 {
+            return false;
+        }
+        let right = self.origin_x.saturating_add(self.width).saturating_sub(1);
+        let bottom = self.origin_y.saturating_add(self.height).saturating_sub(1);
+        min_x <= right && max_x >= self.origin_x && min_y <= bottom && max_y >= self.origin_y
+    }
+
+    fn set(&mut self, x: usize, y: usize, ch: char) {
+        if let Some((gx, gy)) = self.local(x, y) {
+            self.grid[gy][gx] = ch;
+        }
+    }
+
+    fn set_arrow(&mut self, x: usize, y: usize, ch: char) {
+        if let Some((gx, gy)) = self.local(x, y) {
+            self.grid[gy][gx] = ch;
+            self.mask[gy][gx] = true;
+        }
+    }
+
+    fn fill_h(&mut self, y: usize, a: usize, b: usize, ch: char) {
+        self.fill_h_impl(y, a, b, ch, false);
+    }
+
+    fn fill_v(&mut self, x: usize, a: usize, b: usize, ch: char) {
+        self.fill_v_impl(x, a, b, ch, false);
+    }
+
+    fn fill_h_arrow(&mut self, y: usize, a: usize, b: usize, ch: char) {
+        self.fill_h_impl(y, a, b, ch, true);
+    }
+
+    fn fill_v_arrow(&mut self, x: usize, a: usize, b: usize, ch: char) {
+        self.fill_v_impl(x, a, b, ch, true);
+    }
+
+    fn fill_h_impl(&mut self, y: usize, a: usize, b: usize, ch: char, arrow: bool) {
+        if self.width == 0 || self.height == 0 {
+            return;
+        }
+        let top = self.origin_y;
+        let bottom = self.origin_y.saturating_add(self.height).saturating_sub(1);
+        if y < top || y > bottom {
+            return;
+        }
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        let left = self.origin_x;
+        let right = self.origin_x.saturating_add(self.width).saturating_sub(1);
+        let start = lo.max(left);
+        let end = hi.min(right);
+        if start > end {
+            return;
+        }
+        for x in start..=end {
+            if arrow {
+                self.set_arrow(x, y, ch);
+            } else {
+                self.set(x, y, ch);
+            }
+        }
+    }
+
+    fn fill_v_impl(&mut self, x: usize, a: usize, b: usize, ch: char, arrow: bool) {
+        if self.width == 0 || self.height == 0 {
+            return;
+        }
+        let left = self.origin_x;
+        let right = self.origin_x.saturating_add(self.width).saturating_sub(1);
+        if x < left || x > right {
+            return;
+        }
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        let top = self.origin_y;
+        let bottom = self.origin_y.saturating_add(self.height).saturating_sub(1);
+        let start = lo.max(top);
+        let end = hi.min(bottom);
+        if start > end {
+            return;
+        }
+        for y in start..=end {
+            if arrow {
+                self.set_arrow(x, y, ch);
+            } else {
+                self.set(x, y, ch);
+            }
+        }
+    }
+
+    fn put_str(&mut self, x: usize, y: usize, s: &str) {
+        for (i, ch) in s.chars().enumerate() {
+            if let Some((gx, gy)) = self.local(x.saturating_add(i), y) {
+                self.grid[gy][gx] = ch;
+                // Label menimpa arrow, jadi bersihkan mask pada sel yang tertutup.
+                self.mask[gy][gx] = false;
+            }
+        }
+    }
+}
+
 /// Gambar seluruh garis penghubung pohon sekaligus untuk setiap induk.
 ///
 /// Tiap induk dihubungkan ke "trunk" vertikal di `mid_x` lewat garis horizontal
 /// pendek, lalu trunk bercabang ke masing-masing anak. Karakter persimpangan
 /// dihitung dari arah yang benar-benar terpakai agar tidak ada garis yang
 /// menggantung tanpa sambungan (mis. `┴` tanpa garis horizontal ke induk).
-fn draw_tree_edges(grid: &mut [Vec<char>], nodes: &[CanvasNodeInfo], ascii: bool) {
+fn draw_tree_edges(
+    surface: &mut Surface,
+    nodes: &[CanvasNodeInfo],
+    children_map: &[Vec<usize>],
+    ascii: bool,
+) {
     let h = if ascii { '-' } else { '─' };
     let v = if ascii { '|' } else { '│' };
 
     for (pidx, parent) in nodes.iter().enumerate() {
-        let children: Vec<usize> = nodes
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| n.parent_idx == Some(pidx))
-            .map(|(i, _)| i)
-            .collect();
+        let children = &children_map[pidx];
         if children.is_empty() {
             continue;
         }
 
         let px = parent.x + parent.width;
         let py = parent.y;
+        let min_cx = children.iter().map(|&ci| nodes[ci].x).min().unwrap_or(px);
+        let max_cx = children.iter().map(|&ci| nodes[ci].x).max().unwrap_or(px);
 
         // Semua anak sejajar dengan induk (umumnya anak tunggal): garis lurus.
         if children.iter().all(|&ci| nodes[ci].y == py) {
-            for &ci in &children {
+            if !surface.intersects(px.min(min_cx), py, px.max(max_cx), py) {
+                continue;
+            }
+            for &ci in children {
                 let cx = nodes[ci].x;
-                let limit = cx.min(grid[py].len());
-                for x in px..limit {
-                    set_char(grid, x, py, h);
+                if cx > px {
+                    surface.fill_h(py, px, cx.saturating_sub(1), h);
                 }
             }
             continue;
@@ -386,32 +620,36 @@ fn draw_tree_edges(grid: &mut [Vec<char>], nodes: &[CanvasNodeInfo], ascii: bool
         let mid_x = px + 2;
         let top = children.iter().map(|&ci| nodes[ci].y).min().unwrap_or(py);
         let bottom = children.iter().map(|&ci| nodes[ci].y).max().unwrap_or(py);
+        if !surface.intersects(
+            px.min(mid_x).min(min_cx),
+            top,
+            px.max(mid_x).max(max_cx),
+            bottom,
+        ) {
+            continue;
+        }
 
         // Garis horizontal dari kotak induk menuju trunk.
-        let limit = mid_x.min(grid[py].len());
-        for x in px..limit {
-            set_char(grid, x, py, h);
+        if mid_x > px {
+            surface.fill_h(py, px, mid_x.saturating_sub(1), h);
         }
 
         // Trunk vertikal dari anak teratas sampai anak terbawah.
-        for y in top..=bottom {
-            set_char(grid, mid_x, y, v);
-        }
+        surface.fill_v(mid_x, top, bottom, v);
 
         // Garis horizontal dari trunk menuju tiap anak.
-        for &ci in &children {
+        for &ci in children {
             let cy = nodes[ci].y;
             let cx = nodes[ci].x;
-            if cx > mid_x {
-                let limit = cx.min(grid[cy].len());
-                for x in (mid_x + 1)..limit {
-                    set_char(grid, x, cy, h);
-                }
+            if cx > mid_x.saturating_add(1) {
+                surface.fill_h(cy, mid_x.saturating_add(1), cx.saturating_sub(1), h);
             }
         }
 
         // Pasang karakter persimpangan setelah semua arah diketahui.
-        let mut rows: Vec<usize> = children.iter().map(|&ci| nodes[ci].y).collect();
+        let child_rows: std::collections::HashSet<usize> =
+            children.iter().map(|&ci| nodes[ci].y).collect();
+        let mut rows: Vec<usize> = child_rows.iter().copied().collect();
         rows.push(py);
         rows.sort_unstable();
         rows.dedup();
@@ -419,9 +657,9 @@ fn draw_tree_edges(grid: &mut [Vec<char>], nodes: &[CanvasNodeInfo], ascii: bool
             let up = r > top;
             let down = r < bottom;
             let left = r == py;
-            let right = children.iter().any(|&ci| nodes[ci].y == r);
+            let right = child_rows.contains(&r);
             let ch = junction_char(up, down, left, right, ascii);
-            set_char(grid, mid_x, r, ch);
+            surface.set(mid_x, r, ch);
         }
     }
 }
@@ -456,18 +694,7 @@ fn junction_char(up: bool, down: bool, left: bool, right: bool, ascii: bool) -> 
     }
 }
 
-fn set_char(grid: &mut [Vec<char>], x: usize, y: usize, ch: char) {
-    if y < grid.len() && x < grid[y].len() {
-        grid[y][x] = ch;
-    }
-}
-
-fn draw_arrow_links(
-    grid: &mut [Vec<char>],
-    mask: &mut [Vec<bool>],
-    nodes: &[CanvasNodeInfo],
-    ascii: bool,
-) {
+fn draw_arrow_links(surface: &mut Surface, nodes: &[CanvasNodeInfo], ascii: bool) {
     let index: std::collections::HashMap<&str, usize> = nodes
         .iter()
         .enumerate()
@@ -482,18 +709,12 @@ fn draw_arrow_links(
             if dst_idx == src_idx {
                 continue;
             }
-            draw_arrow(grid, mask, src, &nodes[dst_idx], ascii);
+            draw_arrow(surface, src, &nodes[dst_idx], ascii);
         }
     }
 }
 
-fn draw_arrow(
-    grid: &mut [Vec<char>],
-    mask: &mut [Vec<bool>],
-    src: &CanvasNodeInfo,
-    dst: &CanvasNodeInfo,
-    ascii: bool,
-) {
+fn draw_arrow(surface: &mut Surface, src: &CanvasNodeInfo, dst: &CanvasNodeInfo, ascii: bool) {
     let src_right = src.x + src.width;
     let src_left = src.x.saturating_sub(1);
     let dst_left = dst.x.saturating_sub(1);
@@ -505,36 +726,35 @@ fn draw_arrow(
         let exit_x = src_right;
         let enter_x = dst_left;
         if src.y == dst.y {
-            fill_h(grid, mask, src.y, exit_x, enter_x, bar);
-            put_arrow(grid, mask, enter_x, dst.y, arrow_head(true, ascii));
+            surface.fill_h_arrow(src.y, exit_x, enter_x, bar);
+            surface.set_arrow(enter_x, dst.y, arrow_head(true, ascii));
         } else {
             let corridor = exit_x + (enter_x.saturating_sub(exit_x) / 2).max(1);
-            draw_corridor(grid, mask, src.y, exit_x, corridor, dst.y, enter_x, ascii);
+            draw_corridor(surface, src.y, exit_x, corridor, dst.y, enter_x, ascii);
         }
     } else if dst_right <= src.x {
         // Target di kiri sumber.
         let exit_x = src_left;
         let enter_x = dst_right;
         if src.y == dst.y {
-            fill_h(grid, mask, src.y, exit_x, enter_x, bar);
-            put_arrow(grid, mask, enter_x, dst.y, arrow_head(false, ascii));
+            surface.fill_h_arrow(src.y, exit_x, enter_x, bar);
+            surface.set_arrow(enter_x, dst.y, arrow_head(false, ascii));
         } else {
             let corridor = enter_x + (exit_x.saturating_sub(enter_x) / 2).max(1);
-            draw_corridor(grid, mask, src.y, exit_x, corridor, dst.y, enter_x, ascii);
+            draw_corridor(surface, src.y, exit_x, corridor, dst.y, enter_x, ascii);
         }
     } else if src.y != dst.y {
         // Kolom node bertumpuk (umumnya level yang sama): belok lewat kanan.
         let exit_x = src_right;
         let enter_x = dst_right;
         let corridor = exit_x.max(enter_x) + 2;
-        draw_corridor(grid, mask, src.y, exit_x, corridor, dst.y, enter_x, ascii);
+        draw_corridor(surface, src.y, exit_x, corridor, dst.y, enter_x, ascii);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_corridor(
-    grid: &mut [Vec<char>],
-    mask: &mut [Vec<bool>],
+    surface: &mut Surface,
     sy: usize,
     exit_x: usize,
     corridor_x: usize,
@@ -548,23 +768,19 @@ fn draw_corridor(
     let first_right = corridor_x >= exit_x;
     let second_right = enter_x > corridor_x;
 
-    fill_h(grid, mask, sy, exit_x, corridor_x, bar);
-    fill_v(grid, mask, corridor_x, sy, ty, vbar);
-    fill_h(grid, mask, ty, corridor_x, enter_x, bar);
+    surface.fill_h_arrow(sy, exit_x, corridor_x, bar);
+    surface.fill_v_arrow(corridor_x, sy, ty, vbar);
+    surface.fill_h_arrow(ty, corridor_x, enter_x, bar);
 
     if corridor_x != exit_x {
-        put_arrow(
-            grid,
-            mask,
+        surface.set_arrow(
             corridor_x,
             sy,
             corner_from_horizontal(first_right, down, ascii),
         );
     }
     if enter_x != corridor_x {
-        put_arrow(
-            grid,
-            mask,
+        surface.set_arrow(
             corridor_x,
             ty,
             corner_from_vertical(down, second_right, ascii),
@@ -580,28 +796,7 @@ fn draw_corridor(
     } else {
         arrow_head(second_right, ascii)
     };
-    put_arrow(grid, mask, enter_x, ty, head);
-}
-
-fn fill_h(grid: &mut [Vec<char>], mask: &mut [Vec<bool>], y: usize, a: usize, b: usize, ch: char) {
-    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-    for x in lo..=hi {
-        put_arrow(grid, mask, x, y, ch);
-    }
-}
-
-fn fill_v(grid: &mut [Vec<char>], mask: &mut [Vec<bool>], x: usize, a: usize, b: usize, ch: char) {
-    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-    for y in lo..=hi {
-        put_arrow(grid, mask, x, y, ch);
-    }
-}
-
-fn put_arrow(grid: &mut [Vec<char>], mask: &mut [Vec<bool>], x: usize, y: usize, ch: char) {
-    if y < grid.len() && x < grid[y].len() {
-        grid[y][x] = ch;
-        mask[y][x] = true;
-    }
+    surface.set_arrow(enter_x, ty, head);
 }
 
 fn corner_from_horizontal(horizontal_right: bool, vertical_down: bool, ascii: bool) -> char {
@@ -653,17 +848,20 @@ fn arrow_head_up(ascii: bool) -> char {
     }
 }
 
-fn put_str(grid: &mut [Vec<char>], x: usize, y: usize, s: &str) {
-    if y >= grid.len() {
-        return;
-    }
-    let mut curr_x = x;
-    for ch in s.chars() {
-        if curr_x >= grid[y].len() {
-            break;
+fn draw_node_labels(surface: &mut Surface, nodes: &[CanvasNodeInfo]) {
+    for ln in nodes {
+        let box_text = if ln.marker.is_empty() {
+            format!("[ {} ]", ln.label)
+        } else {
+            format!("[ {} ] {}", ln.label, ln.marker)
+        };
+        let len = box_text.chars().count();
+        if len == 0
+            || !surface.intersects(ln.x, ln.y, ln.x.saturating_add(len.saturating_sub(1)), ln.y)
+        {
+            continue;
         }
-        grid[y][curr_x] = ch;
-        curr_x += 1;
+        surface.put_str(ln.x, ln.y, &box_text);
     }
 }
 
@@ -818,5 +1016,68 @@ mod tests {
             "ascii junction missing:\n{}",
             canvas.to_string()
         );
+    }
+
+    #[test]
+    fn viewport_matches_full_canvas_region() {
+        let mut root = TreeNode::new("root", "Root");
+        for i in 0..4 {
+            let mut branch = TreeNode::new(format!("b{i}"), format!("Branch {i}"));
+            for j in 0..3 {
+                branch
+                    .children
+                    .push(TreeNode::new(format!("l{i}{j}"), format!("Leaf {i}-{j}")));
+            }
+            root.children.push(branch);
+        }
+        // Arrow that crosses several levels/columns.
+        root.children[0].arrow_links.push("l32".to_string());
+        root.children[3].arrow_links.push("b0".to_string());
+
+        let options = opts();
+        let layout = compute_layout(&root, &options);
+        let full = compute_canvas(&root, &options);
+
+        let cases = [
+            (0usize, 0usize, 20usize, 10usize),
+            (10, 5, 30, 15),
+            (
+                full.width.saturating_sub(10),
+                full.height.saturating_sub(8),
+                20,
+                12,
+            ),
+            (full.width + 5, full.height + 5, 8, 8),
+            (5, full.height.saturating_sub(3), 15, 10),
+        ];
+
+        for (pan_x, pan_y, width, height) in cases {
+            let viewport = compute_viewport(&layout, pan_x, pan_y, width, height);
+            for vy in 0..height {
+                for vx in 0..width {
+                    let x = pan_x + vx;
+                    let y = pan_y + vy;
+                    let expected = if y < full.height && x < full.width {
+                        full.grid[y][x]
+                    } else {
+                        ' '
+                    };
+                    assert_eq!(
+                        viewport.grid[vy][vx], expected,
+                        "grid mismatch at viewport ({pan_x},{pan_y}) cell ({vx},{vy}) -> canvas ({x},{y})"
+                    );
+
+                    let expected_mask = if y < full.height && x < full.width {
+                        full.arrow_mask[y][x]
+                    } else {
+                        false
+                    };
+                    assert_eq!(
+                        viewport.arrow_mask[vy][vx], expected_mask,
+                        "arrow mask mismatch at viewport ({pan_x},{pan_y}) cell ({vx},{vy}) -> canvas ({x},{y})"
+                    );
+                }
+            }
+        }
     }
 }
