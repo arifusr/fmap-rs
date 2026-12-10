@@ -189,6 +189,10 @@ pub fn run_interactive_tui(
 ) -> Result<()> {
     let mut tree = storage.load_tree(map_id)?;
 
+    // Memilih `--graphics` secara eksplisit hanya masuk akal untuk canvas,
+    // jadi langsung buka mode canvas tanpa perlu `--canvas` lagi.
+    let start_canvas = canvas_mode_requested(start_canvas, graphics_mode);
+
     // Resolve the graphics protocol without querying stdin. Terminal queries
     // can leak a reader thread that swallows the first keypress, so detection
     // is environment based and can be overridden with `--graphics`.
@@ -205,7 +209,11 @@ pub fn run_interactive_tui(
         GraphicsMode::Auto => !matches!(protocol, ProtocolType::Halfblocks),
         _ => true,
     };
-    let ascii_hint = start_canvas && graphics_mode == GraphicsMode::Auto && !start_graphics;
+    let startup_hint = if start_canvas && graphics_mode == GraphicsMode::Auto && !start_graphics {
+        Some(auto_ascii_hint())
+    } else {
+        explicit_graphics_hint(graphics_mode)
+    };
 
     // Setup terminal
     enable_raw_mode()?;
@@ -223,7 +231,7 @@ pub fn run_interactive_tui(
         GraphicsSetup {
             picker,
             start_graphics,
-            ascii_hint,
+            startup_hint,
             initial_zoom: zoom,
         },
     );
@@ -243,7 +251,7 @@ pub fn run_interactive_tui(
 struct GraphicsSetup {
     picker: Picker,
     start_graphics: bool,
-    ascii_hint: bool,
+    startup_hint: Option<&'static str>,
     initial_zoom: f32,
 }
 
@@ -258,7 +266,7 @@ fn tui_loop<B: ratatui::backend::Backend>(
     let GraphicsSetup {
         picker,
         start_graphics,
-        ascii_hint,
+        startup_hint,
         initial_zoom,
     } = graphics;
     let graphics_protocol = picker.protocol_type();
@@ -273,13 +281,7 @@ fn tui_loop<B: ratatui::backend::Backend>(
     let mut info_scroll: u16 = 0;
     let mut prompt: Option<PromptState> = None;
     let mut delete_confirm: Option<DeleteConfirm> = None;
-    let mut status: Option<StatusMessage> = if ascii_hint {
-        Some(status_ok(
-            "Terminal tidak terdeteksi mendukung grafis; memakai canvas ASCII. Tekan g untuk halfblocks, atau jalankan dengan --graphics sixel/kitty.",
-        ))
-    } else {
-        None
-    };
+    let mut status: Option<StatusMessage> = startup_hint.map(status_ok);
     let mut pan_x: usize = 0;
     let mut pan_y: usize = 0;
     let mut zoom: f32 = if initial_zoom.is_finite() {
@@ -1261,6 +1263,12 @@ fn protocol_label(protocol: ProtocolType) -> &'static str {
     }
 }
 
+/// `--graphics` besides `auto` is only meaningful for the canvas, so it also
+/// opens canvas mode without requiring a separate `--canvas` flag.
+fn canvas_mode_requested(canvas: bool, graphics: GraphicsMode) -> bool {
+    canvas || !matches!(graphics, GraphicsMode::Auto)
+}
+
 fn resolve_graphics_protocol(mode: GraphicsMode) -> ProtocolType {
     match mode {
         GraphicsMode::Auto => detect_graphics_protocol_from_env(),
@@ -1273,26 +1281,43 @@ fn resolve_graphics_protocol(mode: GraphicsMode) -> ProtocolType {
 
 /// Best-effort detection without writing/reading terminal queries.
 fn detect_graphics_protocol_from_env() -> ProtocolType {
-    let term = std::env::var("TERM")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let term_program = std::env::var("TERM_PROGRAM")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let lc_terminal = std::env::var("LC_TERMINAL")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let term = std::env::var("TERM").unwrap_or_default();
+    let term_program = std::env::var("TERM_PROGRAM").unwrap_or_default();
+    let lc_terminal = std::env::var("LC_TERMINAL").unwrap_or_default();
+    let kitty_window = std::env::var_os("KITTY_WINDOW_ID").is_some();
 
-    if std::env::var_os("KITTY_WINDOW_ID").is_some() || term.contains("kitty") {
+    detect_graphics_protocol(&term, &term_program, &lc_terminal, kitty_window)
+}
+
+/// Pure version of [`detect_graphics_protocol_from_env`] so the heuristics can
+/// be unit-tested without mutating process-wide environment variables.
+fn detect_graphics_protocol(
+    term: &str,
+    term_program: &str,
+    lc_terminal: &str,
+    kitty_window: bool,
+) -> ProtocolType {
+    let term = term.to_ascii_lowercase();
+    let term_program = term_program.to_ascii_lowercase();
+    let lc_terminal = lc_terminal.to_ascii_lowercase();
+
+    if kitty_window || term.contains("kitty") {
         return ProtocolType::Kitty;
     }
 
+    // VS Code's xterm.js only renders images when the user enables
+    // `terminal.integrated.enableImages` (and WebGL is active). That setting is
+    // off by default and there is no environment flag telling us whether it is
+    // on, so prefer the always-working halfblocks renderer. Users who already
+    // enabled images can still force sixel/iTerm2/kitty explicitly.
+    if term_program.contains("vscode") {
+        return ProtocolType::Halfblocks;
+    }
+
     // Terminals that implement the iTerm2 inline-image protocol.
-    if [
-        "iterm", "wezterm", "mintty", "vscode", "tabby", "hyper", "rio",
-    ]
-    .iter()
-    .any(|name| term_program.contains(name))
+    if ["iterm", "wezterm", "mintty", "tabby", "hyper", "rio"]
+        .iter()
+        .any(|name| term_program.contains(name))
         || lc_terminal.contains("iterm")
     {
         return ProtocolType::Iterm2;
@@ -1308,6 +1333,36 @@ fn detect_graphics_protocol_from_env() -> ProtocolType {
 
     // Unknown terminal (including most tmux setups): halfblocks is safe.
     ProtocolType::Halfblocks
+}
+
+fn is_vscode_terminal() -> bool {
+    std::env::var("TERM_PROGRAM")
+        .map(|value| value.to_ascii_lowercase().contains("vscode"))
+        .unwrap_or(false)
+}
+
+/// Shown when auto-detection falls back from graphics to ASCII.
+fn auto_ascii_hint() -> &'static str {
+    if is_vscode_terminal() {
+        "VS Code: gambar terminal nonaktif secara default. Aktifkan \"terminal.integrated.enableImages\": true + renderer WebGL, lalu pakai --graphics sixel/iterm2. Sementara memakai halfblocks (tekan g)."
+    } else {
+        "Terminal tidak terdeteksi mendukung grafis; memakai canvas ASCII. Tekan g untuk halfblocks, atau jalankan dengan --graphics sixel/kitty."
+    }
+}
+
+/// Shown when the user forces an image protocol on a terminal that might not
+/// have images enabled. We cannot know whether VS Code's image addon is active,
+/// so this is a hint rather than an error.
+fn explicit_graphics_hint(mode: GraphicsMode) -> Option<&'static str> {
+    if !is_vscode_terminal() {
+        return None;
+    }
+    match mode {
+        GraphicsMode::Sixel | GraphicsMode::Kitty | GraphicsMode::Iterm2 => Some(
+            "VS Code: jika gambar tidak muncul, aktifkan \"terminal.integrated.enableImages\": true dan renderer WebGL, atau gunakan --graphics halfblocks.",
+        ),
+        _ => None,
+    }
 }
 
 /// Best-effort cell pixel size from the terminal's window metrics.
@@ -1939,6 +1994,50 @@ mod tests {
         input.insert_char('é');
 
         assert_eq!(input.as_str(), "éeta🗺");
+    }
+
+    #[test]
+    fn detects_graphics_protocol_from_environment() {
+        assert_eq!(
+            detect_graphics_protocol("xterm-kitty", "", "", false),
+            ProtocolType::Kitty
+        );
+        assert_eq!(
+            detect_graphics_protocol("xterm-256color", "", "", true),
+            ProtocolType::Kitty
+        );
+        assert_eq!(
+            detect_graphics_protocol("xterm-256color", "vscode", "", false),
+            ProtocolType::Halfblocks
+        );
+        assert_eq!(
+            detect_graphics_protocol("xterm-256color", "iTerm.app", "", false),
+            ProtocolType::Iterm2
+        );
+        assert_eq!(
+            detect_graphics_protocol("wezterm", "WezTerm", "", false),
+            ProtocolType::Iterm2
+        );
+        assert_eq!(
+            detect_graphics_protocol("foot", "", "", false),
+            ProtocolType::Sixel
+        );
+        assert_eq!(
+            detect_graphics_protocol("xterm-256color", "", "", false),
+            ProtocolType::Halfblocks
+        );
+        assert_eq!(
+            detect_graphics_protocol("screen-256color", "", "iTerm2", false),
+            ProtocolType::Iterm2
+        );
+    }
+
+    #[test]
+    fn explicit_graphics_mode_opens_canvas() {
+        assert!(!canvas_mode_requested(false, GraphicsMode::Auto));
+        assert!(canvas_mode_requested(true, GraphicsMode::Auto));
+        assert!(canvas_mode_requested(false, GraphicsMode::Sixel));
+        assert!(canvas_mode_requested(false, GraphicsMode::Ascii));
     }
 
     #[test]

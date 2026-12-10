@@ -65,13 +65,16 @@ pub enum Commands {
     #[command(about = "Buka Interactive TUI (v = Canvas 2D)")]
     Ui {
         map_id: String,
-        #[arg(long, help = "Buka langsung dalam mode 2D Canvas")]
+        #[arg(
+            long,
+            help = "Buka langsung dalam mode 2D Canvas (otomatis bila --graphics selain auto)"
+        )]
         canvas: bool,
         #[arg(
             long,
             value_enum,
             default_value = "auto",
-            help = "Mode render canvas grafis (auto mendeteksi dari environment)"
+            help = "Mode render canvas grafis; menentukan --graphics selain auto juga membuka canvas"
         )]
         graphics: GraphicsMode,
         #[arg(

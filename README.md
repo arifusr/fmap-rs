@@ -179,15 +179,15 @@ Mode Canvas 2D punya dua renderer:
 Deteksi protokol dilakukan dari environment (`TERM`, `TERM_PROGRAM`,
 `KITTY_WINDOW_ID`, `LC_TERMINAL`) tanpa melakukan query stdin, sehingga tidak ada
 risiko keypress pertama "tertelan". Jika auto-deteksi keliru, paksa dengan
-`--graphics`:
+`--graphics` (opsi ini otomatis membuka mode canvas, jadi `--canvas` opsional):
 
 ```bash
-fmap ui <map_id> --canvas --graphics sixel
-fmap ui <map_id> --canvas --graphics kitty
-fmap ui <map_id> --canvas --graphics iterm2
-fmap ui <map_id> --canvas --graphics halfblocks   # fallback blok setengah
-fmap ui <map_id> --canvas --graphics ascii        # mulai dari ASCII
-fmap ui <map_id> --canvas --graphics kitty --zoom 1.5   # mulai zoom 150%
+fmap ui <map_id> --graphics sixel
+fmap ui <map_id> --graphics kitty
+fmap ui <map_id> --graphics iterm2
+fmap ui <map_id> --graphics halfblocks   # fallback blok setengah
+fmap ui <map_id> --graphics ascii        # mulai dari ASCII
+fmap ui <map_id> --graphics kitty --zoom 1.5   # mulai zoom 150%
 ```
 
 Ukuran sel font yang dipakai renderer bisa diatur lewat `--cell-size WxH`.
@@ -207,6 +207,11 @@ sekadar memperbesar bitmap). Nilai awal bisa diberikan lewat `--zoom 0.5..4.0`.
 
 Catatan terminal:
 
+- **VS Code** (termasuk Codespaces) mendukung sixel/iTerm2 hanya jika
+  `"terminal.integrated.enableImages": true` dan renderer terminal memakai
+  WebGL. Setelan ini nonaktif secara default, jadi mode `auto` sengaja memakai
+  **halfblocks** agar canvas tetap terlihat. Setelah images diaktifkan, pilih
+  `--graphics sixel` atau `--graphics iterm2`.
 - **tmux** hanya meneruskan sixel/kitty jika passthrough diaktifkan; jika tidak,
   gunakan `--graphics halfblocks` atau biarkan ASCII.
 - Terminal yang mendukung sixel tetapi tidak mengiklankannya di `TERM`
